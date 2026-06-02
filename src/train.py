@@ -6,9 +6,9 @@ import matplotlib.pyplot as plt
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, WeightedRandomSampler
 from tqdm import tqdm
-from sklearn.metrics import confusion_matrix
+from sklearn.metrics import confusion_matrix, f1_score
 
 from src.model import AgeCNN, ResNet18AgeClassifier
 from src.dataset import AdienceDataset, SyntheticDataset, get_data_transforms, AGE_CLASSES
@@ -18,7 +18,7 @@ class EarlyStopping:
     """
     Validation loss belirli bir epoch boyunca iyileşmezse eğitimi durduran mekanizma.
     """
-    def __init__(self, patience=5, min_delta=0.0):
+    def __init__(self, patience=5, min_delta=0.001):
         self.patience = patience
         self.min_delta = min_delta
         self.counter = 0
@@ -164,7 +164,8 @@ def validate_epoch(model, dataloader, criterion, device):
             
     epoch_loss = running_loss / total
     epoch_acc = correct / total
-    return epoch_loss, epoch_acc, all_trues, all_preds
+    macro_f1 = f1_score(all_trues, all_preds, average='macro', zero_division=0)
+    return epoch_loss, epoch_acc, macro_f1, all_trues, all_preds
 
 
 def main():
@@ -176,6 +177,8 @@ def main():
     parser.add_argument("--synthetic", action="store_true", help="Adience yerine yapay sentetik verilerle eğit")
     parser.add_argument("--data_dir", type=str, default="data/adience", help="Adience veri seti kök klasörü")
     parser.add_argument("--patience", type=int, default=5, help="Early stopping sabır katsayısı")
+    parser.add_argument("--balanced_loss", action="store_true", help="CrossEntropyLoss için sınıf ağırlıklandırması uygula")
+    parser.add_argument("--use_sampler", action="store_true", help="DataLoader için WeightedRandomSampler kullan")
     args = parser.parse_args()
     
     # 1. Cihaz Seçimi (CUDA GPU vs CPU)
@@ -200,10 +203,15 @@ def main():
             print("Eğitim döngüsünü ve model yapılandırmasını test etmek amacıyla otomatik olarak SENTETİK MOD aktif ediliyor.")
             use_synthetic = True
 
+    train_sampler = None
+    class_weights = None
+    class_weights_list = None
+
     if use_synthetic:
         print("\n--- SENTETİK VERİ SETİ İLE EĞİTİM MODU BAŞLATILIYOR ---")
         train_dataset = SyntheticDataset(size=400, transform=train_transform)
         val_dataset = SyntheticDataset(size=100, transform=val_transform)
+        train_loader = DataLoader(train_dataset, batch_size=args.batch_size, shuffle=True, num_workers=0)
     else:
         print(f"\n--- ADIENCE VERİ SETİ İLE EĞİTİM MODU BAŞLATILIYOR (Veri Dizin: {args.data_dir}) ---")
         # Folds: 0-3 Eğitim, 4 Doğrulama (Validation)
@@ -213,13 +221,36 @@ def main():
         try:
             train_dataset = AdienceDataset(args.data_dir, train_folds, transform=train_transform)
             val_dataset = AdienceDataset(args.data_dir, val_folds, transform=val_transform)
+            
+            # Yeniden etiket analizi ve sampler kurulumu (veri kümesi gerçekten yüklendikten sonra)
+            train_labels = [sample[1] for sample in train_dataset.samples]
+            class_counts = np.bincount(train_labels, minlength=8)
+            
+            num_classes = len(AGE_CLASSES)
+            max_count = class_counts.max()
+            class_weights_list = []
+            for count in class_counts:
+                if count > 0:
+                    # Sqrt formula: daha yumuşak ağırlıklar, bias shift'i azaltır
+                    class_weights_list.append(float(np.sqrt(max_count / count)))
+                else:
+                    class_weights_list.append(1.0)
+            class_weights = torch.FloatTensor(class_weights_list).to(device)
+            
+            if args.use_sampler:
+                print("[DENGELEME] WeightedRandomSampler uygulandı.")
+                weights_per_class = 1.0 / (class_counts + 1e-6)
+                sample_weights = [weights_per_class[label] for label in train_labels]
+                train_sampler = WeightedRandomSampler(weights=sample_weights, num_samples=len(sample_weights), replacement=True)
+                train_loader = DataLoader(train_dataset, batch_size=args.batch_size, sampler=train_sampler, num_workers=0)
+            else:
+                train_loader = DataLoader(train_dataset, batch_size=args.batch_size, shuffle=True, num_workers=0)
+                
+            val_loader = DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False, num_workers=0)
         except Exception as e:
             print(f"\n[HATA] Veri seti yüklenirken hata oluştu: {e}")
             print("Bunun yerine sentetik veriyle devam etmek isterseniz lütfen '--synthetic' parametresini ekleyin.")
             return
-
-    train_loader = DataLoader(train_dataset, batch_size=args.batch_size, shuffle=True, num_workers=0)
-    val_loader = DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False, num_workers=0)
 
     # 3. Model Seçimi ve Tanımlanması
     if args.model == "resnet18":
@@ -232,7 +263,11 @@ def main():
     model = model.to(device)
 
     # 4. Kayıp Fonksiyonu ve Optimize Edici
-    criterion = nn.CrossEntropyLoss()
+    if args.balanced_loss and class_weights is not None:
+        print(f"[DENGELEME] Ağırlıklı CrossEntropyLoss uygulandı. Ağırlıklar: {class_weights_list}")
+        criterion = nn.CrossEntropyLoss(weight=class_weights)
+    else:
+        criterion = nn.CrossEntropyLoss()
     optimizer = optim.Adam(model.parameters(), lr=args.lr)
     early_stopping = EarlyStopping(patience=args.patience)
 
@@ -252,7 +287,7 @@ def main():
         
         # Eğitim ve Doğrulama Adımları
         train_loss, train_acc = train_epoch(model, train_loader, criterion, optimizer, device)
-        val_loss, val_acc, val_trues, val_preds = validate_epoch(model, val_loader, criterion, device)
+        val_loss, val_acc, val_macro_f1, val_trues, val_preds = validate_epoch(model, val_loader, criterion, device)
         
         train_losses.append(train_loss)
         train_accs.append(train_acc)
@@ -260,7 +295,7 @@ def main():
         val_accs.append(val_acc)
         
         print(f"Eğitim Kayıp: {train_loss:.4f} | Doğruluk: %{train_acc*100:.2f}")
-        print(f"Doğrulama Kayıp: {val_loss:.4f} | Doğruluk: %{val_acc*100:.2f}")
+        print(f"Doğrulama Kayıp: {val_loss:.4f} | Doğruluk: %{val_acc*100:.2f} | Macro F1: %{val_macro_f1*100:.2f}")
         
         # Log verisi kaydetme
         history.append({
@@ -268,7 +303,8 @@ def main():
             "train_loss": train_loss,
             "train_accuracy": train_acc,
             "val_loss": val_loss,
-            "val_accuracy": val_acc
+            "val_accuracy": val_acc,
+            "val_macro_f1": val_macro_f1
         })
         
         # Checkpoint: En iyi modeli kaydet (Best Model)

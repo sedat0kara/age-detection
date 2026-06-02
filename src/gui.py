@@ -291,12 +291,22 @@ class AgeDetectionGUI:
             
             # Durum etiketini güncelle
             model_name = self.model_combo.get()
-            self.update_status(
-                f"Analiz Tamamlandı!\n\n"
-                f"Model: {model_name}\n"
-                f"Algılanan Yüz: {count}\n\n"
-                f"Çıktı görseli 'outputs/predicted_images/' dizinine kaydedildi."
-            )
+            if count == 0:
+                self.update_status(
+                    f"⚠️ Yüz Bulunamadı!\n\n"
+                    f"Model: {model_name}\n\n"
+                    f"Lütfen:\n"
+                    f"• Daha net bir fotoğraf deneyin\n"
+                    f"• Yüzün tam cepheden göründüğünden emin olun\n"
+                    f"• Işık koşullarını iyileştirin"
+                )
+            else:
+                self.update_status(
+                    f"Analiz Tamamlandı! ✅\n\n"
+                    f"Model: {model_name}\n"
+                    f"Algılanan Yüz: {count}\n\n"
+                    f"Çıktı 'outputs/predicted_images/' dizinine kaydedildi."
+                )
             
             # Çıktıyı diske kaydet
             output_name = f"predicted_{os.path.basename(path)}"

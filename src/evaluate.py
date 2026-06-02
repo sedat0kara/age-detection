@@ -1,11 +1,12 @@
 import os
+import time
 import argparse
 import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
-from sklearn.metrics import classification_report, accuracy_score, precision_recall_fscore_support
+from sklearn.metrics import classification_report, accuracy_score, precision_recall_fscore_support, f1_score
 
 from src.model import AgeCNN, ResNet18AgeClassifier
 from src.dataset import AdienceDataset, SyntheticDataset, get_data_transforms, AGE_CLASSES
@@ -15,6 +16,7 @@ from src.train import plot_confusion_matrix
 def evaluate_model(model_type, model_path, dataloader, device):
     """
     Modeli belirtilen veri yükleyici (dataloader) üzerinde test eder ve metrikleri hesaplar.
+    Hem macro hem weighted metrikler, model boyutu ve inference süresi raporlanır.
     """
     if model_type == "resnet18":
         model = ResNet18AgeClassifier(num_classes=8, pretrained=False)
@@ -23,6 +25,11 @@ def evaluate_model(model_type, model_path, dataloader, device):
         
     if not os.path.exists(model_path):
         raise FileNotFoundError(f"Model dosyası bulunamadı: {model_path}")
+    
+    # Model boyutu ve parametre sayısı
+    total_params = sum(p.numel() for p in model.parameters())
+    trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    model_size_mb = os.path.getsize(model_path) / (1024 * 1024)
         
     model.load_state_dict(torch.load(model_path, map_location=device))
     model.to(device)
@@ -30,8 +37,12 @@ def evaluate_model(model_type, model_path, dataloader, device):
 
     all_trues = []
     all_preds = []
+    total_samples = 0
 
     print(f"\n[EVAL] Model değerlendiriliyor: {model_type.upper()}")
+    
+    # Inference zamanı ölçümü
+    start_time = time.time()
     with torch.no_grad():
         for images, labels in dataloader:
             images = images.to(device)
@@ -40,19 +51,34 @@ def evaluate_model(model_type, model_path, dataloader, device):
             
             all_trues.extend(labels.numpy())
             all_preds.extend(predicted.cpu().numpy())
+            total_samples += images.size(0)
+    elapsed_ms = (time.time() - start_time) * 1000
+    ms_per_image = elapsed_ms / max(total_samples, 1)
 
     y_true = np.array(all_trues)
     y_pred = np.array(all_preds)
 
-    # Metrikleri hesapla
+    # Macro metrikler (sınıf dengesizliğine karşı dirençli)
     acc = accuracy_score(y_true, y_pred)
-    precision, recall, f1, _ = precision_recall_fscore_support(y_true, y_pred, average='weighted', zero_division=0)
+    prec_macro, rec_macro, f1_macro, _ = precision_recall_fscore_support(
+        y_true, y_pred, average='macro', zero_division=0
+    )
+    # Weighted metrikler (referans için)
+    prec_w, rec_w, f1_w, _ = precision_recall_fscore_support(
+        y_true, y_pred, average='weighted', zero_division=0
+    )
     
     # Detaylı Sınıflandırma Raporu (Classification Report)
     class_names = [AGE_CLASSES[i] for i in range(len(AGE_CLASSES))]
     report_str = classification_report(y_true, y_pred, target_names=class_names, zero_division=0)
     
-    return acc, precision, recall, f1, report_str, y_true, y_pred
+    return (
+        acc, 
+        prec_macro, rec_macro, f1_macro,
+        prec_w, rec_w, f1_w,
+        report_str, y_true, y_pred,
+        total_params, model_size_mb, ms_per_image
+    )
 
 
 def main():
@@ -97,16 +123,33 @@ def main():
             continue
             
         try:
-            acc, prec, rec, f1, report, y_true, y_pred = evaluate_model(m_type, model_path, val_loader, device)
+            result = evaluate_model(m_type, model_path, val_loader, device)
+            acc = result[0]
+            prec_macro, rec_macro, f1_macro = result[1], result[2], result[3]
+            prec_w, rec_w, f1_w = result[4], result[5], result[6]
+            report, y_true, y_pred = result[7], result[8], result[9]
+            total_params, model_size_mb, ms_per_image = result[10], result[11], result[12]
             
             # Sonuçları ekrana yazdır
             print("\n" + "="*60)
             print(f" MODEL: {m_type.upper()} SONUÇLARI")
             print("="*60)
-            print(f"Doğruluk (Accuracy) : %{acc*100:.2f}")
-            print(f"Hassasiyet (Precision): %{prec*100:.2f}")
-            print(f"Duyarlılık (Recall)   : %{rec*100:.2f}")
-            print(f"F1 Skor (F1 Score)    : %{f1*100:.2f}")
+            print(f"Doğruluk (Accuracy)       : %{acc*100:.2f}")
+            print(f"")
+            print(f"--- MACRO (Dengesizliğe dirençli) ---")
+            print(f"Macro Precision           : %{prec_macro*100:.2f}")
+            print(f"Macro Recall              : %{rec_macro*100:.2f}")
+            print(f"Macro F1                  : %{f1_macro*100:.2f}")
+            print(f"")
+            print(f"--- WEIGHTED (Referans) ---")
+            print(f"Weighted Precision        : %{prec_w*100:.2f}")
+            print(f"Weighted Recall           : %{rec_w*100:.2f}")
+            print(f"Weighted F1               : %{f1_w*100:.2f}")
+            print(f"")
+            print(f"--- MODEL İSTATİSTİKLERİ ---")
+            print(f"Toplam Parametre          : {total_params:,}")
+            print(f"Model Boyutu              : {model_size_mb:.1f} MB")
+            print(f"Ortalama Inference Süresi : {ms_per_image:.1f} ms/görsel")
             print("-"*60)
             print("Detaylı Sınıflandırma Raporu:")
             print(report)
@@ -117,7 +160,16 @@ def main():
             with open(report_file, "w", encoding="utf-8") as f:
                 f.write(f"MODEL: {m_type.upper()} DEĞERLENDİRME RAPORU\n")
                 f.write("="*40 + "\n")
-                f.write(f"Accuracy: {acc:.4f}\nPrecision: {prec:.4f}\nRecall: {rec:.4f}\nF1 Score: {f1:.4f}\n\n")
+                f.write(f"Accuracy          : {acc:.4f}\n")
+                f.write(f"Macro Precision   : {prec_macro:.4f}\n")
+                f.write(f"Macro Recall      : {rec_macro:.4f}\n")
+                f.write(f"Macro F1          : {f1_macro:.4f}\n")
+                f.write(f"Weighted Precision: {prec_w:.4f}\n")
+                f.write(f"Weighted Recall   : {rec_w:.4f}\n")
+                f.write(f"Weighted F1       : {f1_w:.4f}\n")
+                f.write(f"Toplam Parametre  : {total_params:,}\n")
+                f.write(f"Model Boyutu      : {model_size_mb:.1f} MB\n")
+                f.write(f"Inference Süresi  : {ms_per_image:.1f} ms/görsel\n\n")
                 f.write(report)
             print(f"[KAYDEDİLDİ] Rapor '{report_file}' dosyasına yazıldı.")
 
@@ -132,10 +184,13 @@ def main():
             # Sonuçları listeye ekle
             results.append({
                 "Model": m_type.upper(),
+                "Params": f"{total_params:,}",
+                "Size (MB)": f"{model_size_mb:.1f}",
                 "Accuracy": f"%{acc*100:.2f}",
-                "Precision": f"%{prec*100:.2f}",
-                "Recall": f"%{rec*100:.2f}",
-                "F1-Score": f"%{f1*100:.2f}"
+                "Macro F1": f"%{f1_macro*100:.2f}",
+                "Macro Prec": f"%{prec_macro*100:.2f}",
+                "Macro Rec": f"%{rec_macro*100:.2f}",
+                "ms/img": f"{ms_per_image:.1f}"
             })
             
         except Exception as e:
