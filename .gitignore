@@ -1,0 +1,31 @@
+# Virtual Environment
+.venv/
+venv/
+ENV/
+
+# Python Cache & Compiled Files
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+
+# Large Datasets and Files
+data/
+pretrained/
+models/*.pth
+models/*.bin
+
+# Training logs and outputs
+outputs/predicted_images/
+logs/loss_curve_*.png
+logs/accuracy_curve_*.png
+logs/confusion_matrix_*.png
+logs/*.csv
+logs/*.txt
+
+# IDE Settings
+.vscode/
+.idea/
+*.swp
+*.swo
